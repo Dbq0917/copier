@@ -249,6 +249,24 @@ func main() {
 }
 ```
 
+## Numeric Range Safety
+
+Numeric conversions keep Go's normal rounding and width behavior whenever the source value is representable by the destination type. In particular, a small but nonzero `float64` reading such as `1e-12` is preserved when copied to `float32` or `float64`.
+
+When a value cannot be stored without changing its magnitude or wrapping, `Copy` and `CopyWithOption` return an error that wraps `copier.ErrNumericRange`. This covers float-to-float underflow and overflow, nonzero floating-point values truncated to zero by an integer destination, and integer conversions outside the destination range.
+
+```go
+var source float64 = 1e-300
+var destination float32
+
+err := copier.Copy(&destination, &source)
+if errors.Is(err, copier.ErrNumericRange) {
+    log.Printf("reading cannot be stored as float32: %v", err)
+}
+```
+
+Values already in the normal representable range use the same conversion result as `reflect.Value.Convert`, so existing numeric copies remain unchanged.
+
 ## Complex Data Copying: Nested Structures with Slices
 
 This example demonstrates how Copier can be used to copy data involving complex, nested structures, including slices of structs, to showcase its ability to handle intricate data copying scenarios.

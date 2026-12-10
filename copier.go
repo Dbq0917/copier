@@ -163,11 +163,19 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 	// Just set it if possible to assign for normal types
 	if from.Kind() != reflect.Slice && from.Kind() != reflect.Struct && from.Kind() != reflect.Map && (from.Type().AssignableTo(to.Type()) || from.Type().ConvertibleTo(to.Type())) {
 		if !isPtrFrom || !opt.DeepCopy {
-			to.Set(from.Convert(to.Type()))
+			converted, err := convertNumericValue(to.Type(), from)
+			if err != nil {
+				return err
+			}
+			to.Set(converted)
 		} else {
 			fromCopy := reflect.New(from.Type())
 			fromCopy.Set(from.Elem())
-			to.Set(fromCopy.Convert(to.Type()))
+			converted, err := convertNumericValue(to.Type(), fromCopy.Elem())
+			if err != nil {
+				return err
+			}
+			to.Set(converted)
 		}
 		return
 	}
@@ -272,6 +280,9 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 		}
 	}
 
+	fromTypeFields := deepFields(fromType)
+	toTypeFields := deepFields(toType)
+
 	for i := 0; i < amount; i++ {
 		var dest, source reflect.Value
 
@@ -318,17 +329,20 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 		}
 
 		var flgs flags
-		flgs, err = getFlags(dest, source, toType, fromType, opt)
-		if err != nil {
-			return err
+		if opt.Must || hasCopierTag(toType) || hasCopierTag(fromType) {
+			flgs, err = getFlags(dest, source, toType, fromType, opt)
+			if err != nil {
+				return err
+			}
 		}
 
 		// check source
 		if source.IsValid() {
 			copyUnexportedStructFields(dest, source)
 
+			fieldNamesMapping := getFieldNamesMapping(mappings, fromType, toType)
+
 			// Copy from source field to dest field or method
-			fromTypeFields := deepFields(fromType)
 			for _, field := range fromTypeFields {
 				name := field.Name
 
@@ -339,8 +353,6 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				if (fieldFlags & tagIgnore) != 0 {
 					continue
 				}
-
-				fieldNamesMapping := getFieldNamesMapping(mappings, fromType, toType)
 
 				srcFieldName, destFieldName := getFieldName(name, flgs, fieldNamesMapping)
 
@@ -408,22 +420,28 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 			}
 
 			// Copy from from method to dest field
-			for _, field := range deepFields(toType) {
-				name := field.Name
-				srcFieldName, destFieldName := getFieldName(name, flgs, getFieldNamesMapping(mappings, fromType, toType))
+			sourceMethodType := source.Type()
+			if source.CanAddr() {
+				sourceMethodType = source.Addr().Type()
+			}
+			if sourceMethodType.NumMethod() > 0 {
+				for _, field := range toTypeFields {
+					name := field.Name
+					srcFieldName, destFieldName := getFieldName(name, flgs, fieldNamesMapping)
 
-				var fromMethod reflect.Value
-				if source.CanAddr() {
-					fromMethod = source.Addr().MethodByName(srcFieldName)
-				} else {
-					fromMethod = source.MethodByName(srcFieldName)
-				}
+					var fromMethod reflect.Value
+					if source.CanAddr() {
+						fromMethod = source.Addr().MethodByName(srcFieldName)
+					} else {
+						fromMethod = source.MethodByName(srcFieldName)
+					}
 
-				if fromMethod.IsValid() && fromMethod.Type().NumIn() == 0 && fromMethod.Type().NumOut() == 1 && !shouldIgnore(fromMethod, flgs.BitFlags[name], opt.IgnoreEmpty) {
-					if toField := fieldByName(dest, destFieldName, opt.CaseSensitive); toField.IsValid() && toField.CanSet() {
-						values := fromMethod.Call([]reflect.Value{})
-						if len(values) >= 1 {
-							set(toField, values[0], opt.DeepCopy, converters)
+					if fromMethod.IsValid() && fromMethod.Type().NumIn() == 0 && fromMethod.Type().NumOut() == 1 && !shouldIgnore(fromMethod, flgs.BitFlags[name], opt.IgnoreEmpty) {
+						if toField := fieldByName(dest, destFieldName, opt.CaseSensitive); toField.IsValid() && toField.CanSet() {
+							values := fromMethod.Call([]reflect.Value{})
+							if len(values) >= 1 {
+								set(toField, values[0], opt.DeepCopy, converters)
+							}
 						}
 					}
 				}
@@ -629,7 +647,11 @@ func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]Typ
 
 	// try convert directly
 	if from.Type().ConvertibleTo(to.Type()) {
-		to.Set(from.Convert(to.Type()))
+		converted, err := convertNumericValue(to.Type(), from)
+		if err != nil {
+			return false, err
+		}
+		to.Set(converted)
 		return true, nil
 	}
 
@@ -672,7 +694,11 @@ func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]Typ
 			return true, nil
 		}
 		if to.CanSet() && rv.Type().ConvertibleTo(to.Type()) {
-			to.Set(rv.Convert(to.Type()))
+			converted, err := convertNumericValue(to.Type(), rv)
+			if err != nil {
+				return false, err
+			}
+			to.Set(converted)
 			return true, nil
 		}
 		return false, nil
@@ -801,6 +827,24 @@ func getFlags(dest, src reflect.Value, toType, fromType reflect.Type, opt Option
 	}
 
 	return flgs, nil
+}
+
+var copierTagPresenceCache sync.Map
+
+func hasCopierTag(reflectType reflect.Type) bool {
+	if cached, ok := copierTagPresenceCache.Load(reflectType); ok {
+		return cached.(bool)
+	}
+
+	hasTag := false
+	for _, field := range deepFields(reflectType) {
+		if _, ok := field.Tag.Lookup("copier"); ok {
+			hasTag = true
+			break
+		}
+	}
+	copierTagPresenceCache.Store(reflectType, hasTag)
+	return hasTag
 }
 
 // checkBitFlags Checks flags for error or panic conditions.
