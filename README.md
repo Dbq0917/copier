@@ -324,6 +324,14 @@ func main() {
 | `copier:"override"` | Forces the field to be copied even if `IgnoreEmpty` is set. Useful for overriding existing values with empty ones |
 | `FieldName`         | Specifies a custom field name for copying when field names do not match between structs.                          |
 
+## Deep copy
+
+With `copier.Option{DeepCopy: true}` the destination is fully detached from the source:
+
+- Pointers, slices and maps are always freshly allocated, at every nesting level, no matter how the destination was initialized (zero value, preallocated, or built with `append`). Mutating the copy never leaks back into the source, nor the other way around.
+- Cyclic structures (e.g. a child pointing back to its parent) are copied safely instead of overflowing the stack; back references point to the corresponding copy.
+- A field that exists on both sides but cannot be copied because of incompatible types is reported as an `ErrFieldTypeMismatch` error instead of being silently skipped.
+
 ## Contributing
 
 You can help to make the project better, check out [http://gorm.io/contribute.html](http://gorm.io/contribute.html) for things you can do.

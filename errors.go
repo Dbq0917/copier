@@ -8,4 +8,5 @@ var (
 	ErrMapKeyNotMatch                = errors.New("map's key type doesn't match")
 	ErrNotSupported                  = errors.New("not supported")
 	ErrFieldNameTagStartNotUpperCase = errors.New("copier field name tag must be start upper case")
+	ErrFieldTypeMismatch             = errors.New("field type mismatch")
 )

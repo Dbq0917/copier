@@ -55,6 +55,9 @@ type Option struct {
 }
 
 func (opt Option) converters() map[converterPair]TypeConverter {
+	if len(opt.Converters) == 0 {
+		return nil
+	}
 	var converters = map[converterPair]TypeConverter{}
 
 	// save converters into map for faster lookup
@@ -82,6 +85,9 @@ type converterPair struct {
 }
 
 func (opt Option) fieldNameMapping() map[converterPair]FieldNameMapping {
+	if len(opt.FieldNameMapping) == 0 {
+		return nil
+	}
 	var mapping = map[converterPair]FieldNameMapping{}
 
 	for i := range opt.FieldNameMapping {
@@ -125,7 +131,47 @@ func CopyWithOption(toValue interface{}, fromValue interface{}, opt Option) (err
 	return copier(toValue, fromValue, opt)
 }
 
+// visit identifies a source reference (pointer, map or slice) that was
+// already deep copied, so cyclic and shared references can be resolved
+// to the same destination copy instead of being copied again.
+type visit struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+// copyState tracks references already copied during a DeepCopy so that
+// cyclic structures terminate and shared references stay shared in the copy.
+type copyState struct {
+	visited map[visit]reflect.Value
+}
+
+func newCopyState(opt Option) *copyState {
+	if !opt.DeepCopy {
+		return nil
+	}
+	return &copyState{visited: make(map[visit]reflect.Value)}
+}
+
+// canContainReferences reports whether a value of the given kind may
+// eventually reference the pointer that points to it, i.e. whether it can
+// take part in a reference cycle.
+func canContainReferences(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Ptr, reflect.Interface:
+		return true
+	}
+	return false
+}
+
 func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) {
+	_, err = copierInternal(toValue, fromValue, opt, newCopyState(opt))
+	return err
+}
+
+// copierInternal copies fromValue into toValue and reports whether anything
+// was actually copied, so callers can detect silently dropped values.
+func copierInternal(toValue interface{}, fromValue interface{}, opt Option, state *copyState) (copied bool, err error) {
 	var (
 		isSlice    bool
 		amount     = 1
@@ -136,12 +182,34 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 	)
 
 	if !to.CanAddr() {
-		return ErrInvalidCopyDestination
+		return false, ErrInvalidCopyDestination
 	}
 
 	// Return is from value is invalid
 	if !from.IsValid() {
-		return ErrInvalidCopyFrom
+		return false, ErrInvalidCopyFrom
+	}
+
+	// Remember the destination that corresponds to a source pointer, so a
+	// later reference to the same pointer (e.g. a child pointing back to its
+	// parent) resolves to the copy instead of being copied again endlessly.
+	// The entry is removed once this pointer's copy is complete, so shared
+	// (non-cyclic) references are still copied independently.
+	if state != nil {
+		if fromPtr := reflect.ValueOf(fromValue); fromPtr.Kind() == reflect.Ptr && !fromPtr.IsNil() {
+			key := visit{typ: fromPtr.Type(), ptr: fromPtr.Pointer()}
+			if _, ok := state.visited[key]; !ok {
+				if toPtr := reflect.ValueOf(toValue); toPtr.Kind() == reflect.Ptr && !toPtr.IsNil() {
+					switch {
+					case toPtr.Type() == fromPtr.Type():
+						state.visited[key] = toPtr
+					case indirect(toPtr).IsValid() && indirect(toPtr).Type() == fromPtr.Type().Elem():
+						state.visited[key] = indirect(toPtr)
+					}
+				}
+			}
+			defer delete(state.visited, key)
+		}
 	}
 
 	fromType, isPtrFrom := indirectType(from.Type())
@@ -169,26 +237,47 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 			fromCopy.Set(from.Elem())
 			to.Set(fromCopy.Convert(to.Type()))
 		}
-		return
+		return true, nil
 	}
 
 	if from.Kind() != reflect.Slice && fromType.Kind() == reflect.Map && toType.Kind() == reflect.Map {
 		if !fromType.Key().ConvertibleTo(toType.Key()) {
-			return ErrMapKeyNotMatch
+			return false, ErrMapKeyNotMatch
 		}
 
-		if to.IsNil() {
+		if state != nil {
+			// DeepCopy: always detach the destination from the source map,
+			// and resolve maps already copied (cyclic or shared references).
+			if from.IsNil() {
+				to.Set(reflect.Zero(to.Type()))
+				return true, nil
+			}
+			fresh := reflect.MakeMapWithSize(toType, from.Len())
+			if canContainReferences(toType.Key().Kind()) || canContainReferences(toType.Elem().Kind()) {
+				key := visit{typ: from.Type(), ptr: from.Pointer()}
+				if dst, ok := state.visited[key]; ok && dst.Type().AssignableTo(to.Type()) {
+					to.Set(dst)
+					return true, nil
+				}
+				state.visited[key] = fresh
+				defer delete(state.visited, key)
+			}
+			to.Set(fresh)
+		} else if to.IsNil() {
 			to.Set(reflect.MakeMapWithSize(toType, from.Len()))
 		}
 
-		for _, k := range from.MapKeys() {
+		iter := from.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			fromValue := iter.Value()
 			toKey := indirect(reflect.New(toType.Key()))
-			isSet, err := set(toKey, k, opt.DeepCopy, converters)
+			isSet, err := set(toKey, k, opt.DeepCopy, converters, state)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if !isSet {
-				return fmt.Errorf("%w map, old key: %v, new key: %v", ErrNotSupported, k.Type(), toType.Key())
+				return false, fmt.Errorf("%w map, old key: %v, new key: %v", ErrNotSupported, k.Type(), toType.Key())
 			}
 
 			elemType := toType.Elem()
@@ -196,13 +285,17 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				elemType, _ = indirectType(elemType)
 			}
 			toValue := indirect(reflect.New(elemType))
-			isSet, err = set(toValue, from.MapIndex(k), opt.DeepCopy, converters)
+			isSet, err = set(toValue, fromValue, opt.DeepCopy, converters, state)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if !isSet {
-				if err = copier(toValue.Addr().Interface(), from.MapIndex(k).Interface(), opt); err != nil {
-					return err
+				valueCopied, err := copierInternal(toValue.Addr().Interface(), fromValue.Interface(), opt, state)
+				if err != nil {
+					return false, err
+				}
+				if !valueCopied && opt.DeepCopy && !triviallyEmpty(fromValue) {
+					return false, fmt.Errorf("copier: %w, cannot copy map value of type %s to %s", ErrFieldTypeMismatch, fromValue.Type(), elemType)
 				}
 			}
 
@@ -215,15 +308,37 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				toValue = toValue.Addr()
 			}
 		}
-		return
+		return true, nil
 	}
 
 	if from.Kind() == reflect.Slice && to.Kind() == reflect.Slice {
 		// Return directly if both slices are nil
 		if from.IsNil() && to.IsNil() {
-			return
+			return true, nil
 		}
-		if to.IsNil() {
+		if state != nil {
+			// DeepCopy: always allocate a fresh backing array so the copy
+			// never shares memory with the source (or a previous destination),
+			// no matter how the destination was initialized.
+			if from.IsNil() {
+				to.Set(reflect.Zero(to.Type()))
+				return true, nil
+			}
+			track := from.Len() > 0 && canContainReferences(to.Type().Elem().Kind())
+			if track {
+				key := visit{typ: from.Type(), ptr: from.Pointer(), len: from.Len()}
+				if dst, ok := state.visited[key]; ok && dst.Type().AssignableTo(to.Type()) {
+					to.Set(dst)
+					return true, nil
+				}
+				slice := reflect.MakeSlice(to.Type(), from.Len(), from.Len())
+				state.visited[key] = slice
+				defer delete(state.visited, key)
+				to.Set(slice)
+			} else {
+				to.Set(reflect.MakeSlice(to.Type(), from.Len(), from.Len()))
+			}
+		} else if to.IsNil() {
 			slice := reflect.MakeSlice(reflect.SliceOf(to.Type().Elem()), from.Len(), from.Cap())
 			to.Set(slice)
 		}
@@ -232,15 +347,21 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				if to.Len() < i+1 {
 					to.Set(reflect.Append(to, reflect.New(to.Type().Elem()).Elem()))
 				}
-				isSet, err := set(to.Index(i), from.Index(i), opt.DeepCopy, converters)
+				isSet, err := set(to.Index(i), from.Index(i), opt.DeepCopy, converters, state)
 				if err != nil {
-					return err
+					return false, err
 				}
 				if !isSet {
-					// ignore error while copy slice element
-					err = copier(to.Index(i).Addr().Interface(), from.Index(i).Interface(), opt)
+					elemCopied, err := copierInternal(to.Index(i).Addr().Interface(), from.Index(i).Interface(), opt, state)
 					if err != nil {
-						continue
+						if !opt.DeepCopy {
+							// ignore error while copy slice element
+							continue
+						}
+						return false, err
+					}
+					if !elemCopied && opt.DeepCopy && !triviallyEmpty(from.Index(i)) {
+						return false, fmt.Errorf("copier: %w, cannot copy slice element of type %s to %s", ErrFieldTypeMismatch, from.Index(i).Type(), to.Type().Elem())
 					}
 				}
 			}
@@ -249,19 +370,19 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				to.SetLen(from.Len())
 			}
 
-			return
+			return true, nil
 		}
 	}
 
 	if fromType.Kind() != reflect.Struct || toType.Kind() != reflect.Struct {
 		// skip not supported type
-		return
+		return false, nil
 	}
 
 	if len(converters) > 0 {
-		if ok, e := set(to, from, opt.DeepCopy, converters); e == nil && ok {
+		if ok, e := set(to, from, opt.DeepCopy, converters, state); e == nil && ok {
 			// converter supported
-			return
+			return true, nil
 		}
 	}
 
@@ -269,9 +390,19 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 		isSlice = true
 		if from.Kind() == reflect.Slice {
 			amount = from.Len()
+			if state != nil && to.Kind() == reflect.Slice {
+				// DeepCopy: detach the destination slice from the source,
+				// whatever shape the destination was initialized with.
+				if from.IsNil() {
+					to.Set(reflect.Zero(to.Type()))
+				} else {
+					to.Set(reflect.MakeSlice(to.Type(), 0, amount))
+				}
+			}
 		}
 	}
 
+	copiedAny := false
 	for i := 0; i < amount; i++ {
 		var dest, source reflect.Value
 
@@ -290,7 +421,7 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 		}
 
 		if len(converters) > 0 {
-			if ok, e := set(dest, source, opt.DeepCopy, converters); e == nil && ok {
+			if ok, e := set(dest, source, opt.DeepCopy, converters, state); e == nil && ok {
 				if isSlice {
 					// FIXME: maybe should check the other types?
 					if to.Type().Elem().Kind() == reflect.Ptr {
@@ -306,6 +437,7 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 					to.Set(dest)
 				}
 
+				copiedAny = true
 				continue
 			}
 		}
@@ -320,37 +452,29 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 		var flgs flags
 		flgs, err = getFlags(dest, source, toType, fromType, opt)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		// check source
 		if source.IsValid() {
-			copyUnexportedStructFields(dest, source)
+			if copyUnexportedStructFields(dest, source) {
+				copiedAny = true
+			}
+
+			plan := getStructPlan(toType, fromType, flgs, mappings, opt)
 
 			// Copy from source field to dest field or method
-			fromTypeFields := deepFields(fromType)
-			for _, field := range fromTypeFields {
-				name := field.Name
+			for i := range plan.fields {
+				fieldPlan := &plan.fields[i]
 
-				// Get bit flags for field
-				fieldFlags := flgs.BitFlags[name]
-
-				// Check if we should ignore copying
-				if (fieldFlags & tagIgnore) != 0 {
-					continue
-				}
-
-				fieldNamesMapping := getFieldNamesMapping(mappings, fromType, toType)
-
-				srcFieldName, destFieldName := getFieldName(name, flgs, fieldNamesMapping)
-
-				if fromField := fieldByNameOrZeroValue(source, srcFieldName); fromField.IsValid() && !shouldIgnore(fromField, fieldFlags, opt.IgnoreEmpty) {
+				fromField := fieldByIndexOrZeroValue(source, fieldPlan.srcIndex)
+				if fromField.IsValid() && !shouldIgnore(fromField, fieldPlan.flags, opt.IgnoreEmpty) {
 					// process for nested anonymous field
 					destFieldNotSet := false
-					if f, ok := dest.Type().FieldByName(destFieldName); ok {
+					if fieldPlan.destInitIndex != nil {
 						// only initialize parent embedded struct pointer in the path
-						for idx := range f.Index[:len(f.Index)-1] {
-							destField := dest.FieldByIndex(f.Index[:idx+1])
+						for idx := range fieldPlan.destInitIndex[:len(fieldPlan.destInitIndex)-1] {
+							destField := dest.FieldByIndex(fieldPlan.destInitIndex[:idx+1])
 
 							if destField.Kind() != reflect.Ptr {
 								continue
@@ -374,33 +498,43 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 						break
 					}
 
-					toField := fieldByName(dest, destFieldName, opt.CaseSensitive)
+					toField := fieldByIndexOrZeroValue(dest, fieldPlan.destIndex)
 					if toField.IsValid() {
 						if toField.CanSet() {
-							isSet, err := set(toField, fromField, opt.DeepCopy, converters)
+							isSet, err := set(toField, fromField, opt.DeepCopy, converters, state)
 							if err != nil {
-								return err
+								return false, err
 							}
 							if !isSet {
-								if err := copier(toField.Addr().Interface(), fromField.Interface(), opt); err != nil {
-									return err
+								fieldCopied, err := copierInternal(toField.Addr().Interface(), fromField.Interface(), opt, state)
+								if err != nil {
+									return false, err
 								}
+								if !fieldCopied {
+									if opt.DeepCopy && !triviallyEmpty(fromField) {
+										return false, fmt.Errorf("copier: %w, cannot copy field %s of type %s to %s", ErrFieldTypeMismatch, fieldPlan.destName, fromField.Type(), toField.Type())
+									}
+								} else {
+									copiedAny = true
+								}
+							} else {
+								copiedAny = true
 							}
-							if fieldFlags != 0 {
+							if fieldPlan.flags != 0 {
 								// Note that a copy was made
-								flgs.BitFlags[name] = fieldFlags | hasCopied
+								flgs.BitFlags[fieldPlan.name] = fieldPlan.flags | hasCopied
 							}
 						}
 					} else {
 						// try to set to method
 						var toMethod reflect.Value
-						if dest.CanAddr() {
-							toMethod = dest.Addr().MethodByName(destFieldName)
-						} else {
-							toMethod = dest.MethodByName(destFieldName)
+						if dest.CanAddr() && fieldPlan.destMethod >= 0 {
+							toMethod = dest.Addr().Method(fieldPlan.destMethod)
+						} else if fieldPlan.destMethodVal >= 0 {
+							toMethod = dest.Method(fieldPlan.destMethodVal)
 						}
 
-						if toMethod.IsValid() && toMethod.Type().NumIn() == 1 && fromField.Type().AssignableTo(toMethod.Type().In(0)) {
+						if toMethod.IsValid() && fieldPlan.destMethodArg != nil && fromField.Type().AssignableTo(fieldPlan.destMethodArg) {
 							toMethod.Call([]reflect.Value{fromField})
 						}
 					}
@@ -408,22 +542,22 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 			}
 
 			// Copy from from method to dest field
-			for _, field := range deepFields(toType) {
-				name := field.Name
-				srcFieldName, destFieldName := getFieldName(name, flgs, getFieldNamesMapping(mappings, fromType, toType))
-
+			for i := range plan.methods {
+				methodPlan := &plan.methods[i]
 				var fromMethod reflect.Value
-				if source.CanAddr() {
-					fromMethod = source.Addr().MethodByName(srcFieldName)
-				} else {
-					fromMethod = source.MethodByName(srcFieldName)
+				if source.CanAddr() && methodPlan.srcMethodPtr >= 0 {
+					fromMethod = source.Addr().Method(methodPlan.srcMethodPtr)
+				} else if methodPlan.srcMethodVal >= 0 {
+					fromMethod = source.Method(methodPlan.srcMethodVal)
 				}
 
-				if fromMethod.IsValid() && fromMethod.Type().NumIn() == 0 && fromMethod.Type().NumOut() == 1 && !shouldIgnore(fromMethod, flgs.BitFlags[name], opt.IgnoreEmpty) {
-					if toField := fieldByName(dest, destFieldName, opt.CaseSensitive); toField.IsValid() && toField.CanSet() {
+				if fromMethod.IsValid() && !shouldIgnore(fromMethod, methodPlan.flags, opt.IgnoreEmpty) {
+					if toField := fieldByIndexOrZeroValue(dest, methodPlan.destIndex); toField.IsValid() && toField.CanSet() {
 						values := fromMethod.Call([]reflect.Value{})
 						if len(values) >= 1 {
-							set(toField, values[0], opt.DeepCopy, converters)
+							if ok, _ := set(toField, values[0], opt.DeepCopy, converters, state); ok {
+								copiedAny = true
+							}
 						}
 					}
 				}
@@ -435,15 +569,18 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				if to.Len() < i+1 {
 					to.Set(reflect.Append(to, dest.Addr()))
 				} else {
-					isSet, err := set(to.Index(i), dest.Addr(), opt.DeepCopy, converters)
+					isSet, err := set(to.Index(i), dest.Addr(), opt.DeepCopy, converters, state)
 					if err != nil {
-						return err
+						return false, err
 					}
 					if !isSet {
-						// ignore error while copy slice element
-						err = copier(to.Index(i).Addr().Interface(), dest.Addr().Interface(), opt)
+						_, err = copierInternal(to.Index(i).Addr().Interface(), dest.Addr().Interface(), opt, state)
 						if err != nil {
-							continue
+							if !opt.DeepCopy {
+								// ignore error while copy slice element
+								continue
+							}
+							return false, err
 						}
 					}
 				}
@@ -451,15 +588,18 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 				if to.Len() < i+1 {
 					to.Set(reflect.Append(to, dest))
 				} else {
-					isSet, err := set(to.Index(i), dest, opt.DeepCopy, converters)
+					isSet, err := set(to.Index(i), dest, opt.DeepCopy, converters, state)
 					if err != nil {
-						return err
+						return false, err
 					}
 					if !isSet {
-						// ignore error while copy slice element
-						err = copier(to.Index(i).Addr().Interface(), dest.Interface(), opt)
+						_, err = copierInternal(to.Index(i).Addr().Interface(), dest.Interface(), opt, state)
 						if err != nil {
-							continue
+							if !opt.DeepCopy {
+								// ignore error while copy slice element
+								continue
+							}
+							return false, err
 						}
 					}
 				}
@@ -468,10 +608,27 @@ func copier(toValue interface{}, fromValue interface{}, opt Option) (err error) 
 			to.Set(dest)
 		}
 
-		err = checkBitFlags(flgs.BitFlags)
+		if err = checkBitFlags(flgs.BitFlags); err != nil {
+			return false, err
+		}
 	}
 
-	return
+	return copiedAny || amount == 0, nil
+}
+
+// triviallyEmpty reports whether v holds no data, so failing to copy it
+// does not silently drop anything.
+func triviallyEmpty(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	switch v.Kind() {
+	case reflect.Slice, reflect.Map, reflect.Array, reflect.String:
+		return v.Len() == 0
+	case reflect.Ptr, reflect.Interface:
+		return v.IsNil()
+	}
+	return v.IsZero()
 }
 
 func getFieldNamesMapping(mappings map[converterPair]FieldNameMapping, fromType reflect.Type, toType reflect.Type) map[string]string {
@@ -489,6 +646,161 @@ func getFieldNamesMapping(mappings map[converterPair]FieldNameMapping, fromType 
 	return fieldNamesMapping
 }
 
+// structPlan precomputes how fields and methods are copied between a pair
+// of struct types, so copying many values of the same types does not
+// repeat name resolution.
+type structPlan struct {
+	fields  []fieldCopyPlan
+	methods []methodCopyPlan
+}
+
+type fieldCopyPlan struct {
+	name          string
+	destName      string
+	flags         uint8
+	srcIndex      []int // nil: no matching source field
+	destIndex     []int // nil: no matching dest field
+	destInitIndex []int // case-sensitive dest path used to initialize embedded pointers
+	destMethod    int   // method index on PtrTo(toType), -1 if none
+	destMethodVal int   // method index on toType, -1 if none
+	destMethodArg reflect.Type
+}
+
+type methodCopyPlan struct {
+	name         string
+	flags        uint8
+	srcMethodPtr int // method index on PtrTo(fromType), -1 if none
+	srcMethodVal int // method index on fromType, -1 if none
+	destIndex    []int
+}
+
+type structPlanKey struct {
+	toType, fromType reflect.Type
+	caseSensitive    bool
+	must, noPanic    bool
+}
+
+var structPlanLock sync.RWMutex
+var structPlanMap = make(map[structPlanKey]*structPlan)
+
+func getStructPlan(toType, fromType reflect.Type, flgs flags, mappings map[converterPair]FieldNameMapping, opt Option) *structPlan {
+	// Field name mappings are call specific, do not cache plans using them.
+	if len(mappings) > 0 {
+		return buildStructPlan(toType, fromType, flgs, mappings, opt)
+	}
+
+	key := structPlanKey{
+		toType:        toType,
+		fromType:      fromType,
+		caseSensitive: opt.CaseSensitive,
+		must:          opt.Must,
+		noPanic:       opt.NoPanic,
+	}
+
+	structPlanLock.RLock()
+	plan, ok := structPlanMap[key]
+	structPlanLock.RUnlock()
+	if ok {
+		return plan
+	}
+
+	plan = buildStructPlan(toType, fromType, flgs, mappings, opt)
+
+	structPlanLock.Lock()
+	structPlanMap[key] = plan
+	structPlanLock.Unlock()
+	return plan
+}
+
+func buildStructPlan(toType, fromType reflect.Type, flgs flags, mappings map[converterPair]FieldNameMapping, opt Option) *structPlan {
+	plan := &structPlan{}
+	fieldNamesMapping := getFieldNamesMapping(mappings, fromType, toType)
+
+	for _, field := range deepFields(fromType) {
+		name := field.Name
+
+		// Get bit flags for field
+		fieldFlags := flgs.BitFlags[name]
+
+		// Check if we should ignore copying
+		if (fieldFlags & tagIgnore) != 0 {
+			continue
+		}
+
+		srcFieldName, destFieldName := getFieldName(name, flgs, fieldNamesMapping)
+
+		fieldPlan := fieldCopyPlan{
+			name:          name,
+			destName:      destFieldName,
+			flags:         fieldFlags,
+			destMethod:    -1,
+			destMethodVal: -1,
+		}
+		fieldPlan.srcIndex, _ = cachedFieldIndex(fromType, srcFieldName, true)
+		fieldPlan.destIndex, _ = cachedFieldIndex(toType, destFieldName, opt.CaseSensitive)
+		fieldPlan.destInitIndex, _ = cachedFieldIndex(toType, destFieldName, true)
+
+		if fieldPlan.destIndex == nil {
+			// the value may be set through a method on the destination
+			if method, ok := reflect.PtrTo(toType).MethodByName(destFieldName); ok && method.Type.NumIn() == 2 {
+				fieldPlan.destMethod = method.Index
+				fieldPlan.destMethodArg = method.Type.In(1)
+			}
+			if method, ok := toType.MethodByName(destFieldName); ok && method.Type.NumIn() == 2 {
+				fieldPlan.destMethodVal = method.Index
+				if fieldPlan.destMethodArg == nil {
+					fieldPlan.destMethodArg = method.Type.In(1)
+				}
+			}
+		}
+
+		plan.fields = append(plan.fields, fieldPlan)
+	}
+
+	for _, field := range deepFields(toType) {
+		name := field.Name
+		srcFieldName, destFieldName := getFieldName(name, flgs, fieldNamesMapping)
+
+		methodPlan := methodCopyPlan{
+			name:         name,
+			flags:        flgs.BitFlags[name],
+			srcMethodPtr: -1,
+			srcMethodVal: -1,
+		}
+		if method, ok := reflect.PtrTo(fromType).MethodByName(srcFieldName); ok && method.Type.NumIn() == 1 && method.Type.NumOut() == 1 {
+			methodPlan.srcMethodPtr = method.Index
+		}
+		if method, ok := fromType.MethodByName(srcFieldName); ok && method.Type.NumIn() == 1 && method.Type.NumOut() == 1 {
+			methodPlan.srcMethodVal = method.Index
+		}
+		if methodPlan.srcMethodPtr < 0 && methodPlan.srcMethodVal < 0 {
+			continue
+		}
+		methodPlan.destIndex, _ = cachedFieldIndex(toType, destFieldName, opt.CaseSensitive)
+		if methodPlan.destIndex == nil {
+			continue
+		}
+
+		plan.methods = append(plan.methods, methodPlan)
+	}
+
+	return plan
+}
+
+// fieldByIndexOrZeroValue resolves index on v, returning a zero Value when
+// the path cannot be resolved (e.g. through a nil embedded pointer).
+func fieldByIndexOrZeroValue(v reflect.Value, index []int) (value reflect.Value) {
+	if index == nil {
+		return reflect.Value{}
+	}
+	defer func() {
+		if err := recover(); err != nil {
+			value = reflect.Value{}
+		}
+	}()
+	return v.FieldByIndex(index)
+}
+
 func fieldByNameOrZeroValue(source reflect.Value, fieldName string) (value reflect.Value) {
 	defer func() {
 		if err := recover(); err != nil {
@@ -496,12 +808,28 @@ func fieldByNameOrZeroValue(source reflect.Value, fieldName string) (value refle
 		}
 	}()
 
-	return source.FieldByName(fieldName)
+	index, _ := cachedFieldIndex(source.Type(), fieldName, true)
+	if index == nil {
+		return reflect.Value{}
+	}
+	return source.FieldByIndex(index)
 }
 
-func copyUnexportedStructFields(to, from reflect.Value) {
+func copyUnexportedStructFields(to, from reflect.Value) (copied bool) {
 	if from.Kind() != reflect.Struct || to.Kind() != reflect.Struct || !from.Type().AssignableTo(to.Type()) {
-		return
+		return false
+	}
+
+	// nothing to do if the struct has no unexported fields
+	hasUnexported := false
+	for i := 0; i < to.NumField(); i++ {
+		if to.Type().Field(i).PkgPath != "" {
+			hasUnexported = true
+			break
+		}
+	}
+	if !hasUnexported {
+		return false
 	}
 
 	// create a shallow copy of 'to' to get all fields
@@ -515,10 +843,90 @@ func copyUnexportedStructFields(to, from reflect.Value) {
 		}
 	}
 	to.Set(tmp)
+	return true
 }
 
 func shouldIgnore(v reflect.Value, bitFlags uint8, ignoreEmpty bool) bool {
 	return ignoreEmpty && bitFlags&tagOverride == 0 && v.IsZero()
+}
+
+// flagsCacheKey identifies the parsed tag flags for a pair of types.
+type flagsCacheKey struct {
+	toType, fromType reflect.Type
+	must, noPanic    bool
+}
+
+var flagsCacheLock sync.RWMutex
+var flagsCacheMap = make(map[flagsCacheKey]flags)
+
+// fieldLookup identifies a field resolution on a given type.
+type fieldLookup struct {
+	typ           reflect.Type
+	name          string
+	caseSensitive bool
+}
+
+var fieldLookupLock sync.RWMutex
+var fieldLookupMap = make(map[fieldLookup][]int)
+
+// cachedFieldIndex resolves name to a field index path on typ, caching the
+// result. A nil path with ok=true means the field does not exist.
+func cachedFieldIndex(typ reflect.Type, name string, caseSensitive bool) (index []int, ok bool) {
+	key := fieldLookup{typ: typ, name: name, caseSensitive: caseSensitive}
+
+	fieldLookupLock.RLock()
+	index, ok = fieldLookupMap[key]
+	fieldLookupLock.RUnlock()
+	if ok {
+		return index, true
+	}
+
+	index = resolveFieldIndex(typ, name, caseSensitive)
+
+	fieldLookupLock.Lock()
+	fieldLookupMap[key] = index
+	fieldLookupLock.Unlock()
+	return index, true
+}
+
+func resolveFieldIndex(typ reflect.Type, name string, caseSensitive bool) []int {
+	if caseSensitive {
+		if field, found := typ.FieldByName(name); found {
+			return field.Index
+		}
+		return nil
+	}
+
+	// For case-insensitive matching, prioritize exported fields
+	// First try exact match (might be the exported field)
+	if field, found := typ.FieldByName(name); found {
+		return field.Index
+	}
+
+	// If exact match fails, perform case-insensitive matching
+	// but prioritize exported fields while preserving promoted-field lookup.
+	var candidateFields []reflect.StructField
+
+	for _, fieldType := range reflect.VisibleFields(typ) {
+		if strings.EqualFold(fieldType.Name, name) {
+			candidateFields = append(candidateFields, fieldType)
+		}
+	}
+
+	// If there are multiple candidate fields, prioritize exported ones
+	for _, candidate := range candidateFields {
+		if candidate.IsExported() {
+			return candidate.Index
+		}
+	}
+
+	// If no exported field found, return the first match (preserve original behavior)
+	if len(candidateFields) > 0 {
+		return candidateFields[0].Index
+	}
+
+	// If no match found, return nil
+	return nil
 }
 
 var deepFieldsLock sync.RWMutex
@@ -572,14 +980,31 @@ func indirectType(reflectType reflect.Type) (_ reflect.Type, isPtr bool) {
 	return reflectType, isPtr
 }
 
-func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]TypeConverter) (bool, error) {
+func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]TypeConverter, state *copyState) (bool, error) {
 	if !from.IsValid() {
 		return true, nil
 	}
-	if ok, err := lookupAndCopyWithConverter(to, from, converters); err != nil {
-		return false, err
-	} else if ok {
-		return true, nil
+	if len(converters) > 0 {
+		if ok, err := lookupAndCopyWithConverter(to, from, converters); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+
+	if state != nil && from.Kind() == reflect.Ptr && !from.IsNil() {
+		// The source pointer was already copied: reuse that copy so cyclic
+		// references terminate and shared references stay shared.
+		if dst, ok := state.visited[visit{typ: from.Type(), ptr: from.Pointer()}]; ok {
+			if dst.Type().AssignableTo(to.Type()) {
+				to.Set(dst)
+				return true, nil
+			}
+			if dst.Kind() == reflect.Ptr && !dst.IsNil() && dst.Elem().Type().AssignableTo(to.Type()) {
+				to.Set(dst.Elem())
+				return true, nil
+			}
+		}
 	}
 
 	if to.Kind() == reflect.Ptr {
@@ -602,6 +1027,9 @@ func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]Typ
 			}
 			// allocate new `to` variable with default value (eg. *string -> new(string))
 			to.Set(reflect.New(to.Type().Elem()))
+			if state != nil && from.Kind() == reflect.Ptr && !from.IsNil() && canContainReferences(from.Type().Elem().Kind()) {
+				state.visited[visit{typ: from.Type(), ptr: from.Pointer()}] = to
+			}
 		} else if from.Kind() != reflect.Ptr && from.IsZero() {
 			to.Set(reflect.Zero(to.Type()))
 			return true, nil
@@ -680,7 +1108,7 @@ func set(to, from reflect.Value, deepCopy bool, converters map[converterPair]Typ
 
 	// from is ptr
 	if from.Kind() == reflect.Ptr {
-		return set(to, from.Elem(), deepCopy, converters)
+		return set(to, from.Elem(), deepCopy, converters, state)
 	}
 
 	return false, nil
@@ -738,20 +1166,52 @@ func parseTags(tag string) (flg uint8, name string, err error) {
 
 // getTagFlags Parses struct tags for bit flags, field name.
 func getFlags(dest, src reflect.Value, toType, fromType reflect.Type, opt Option) (flags, error) {
-	flgs := flags{
-		BitFlags: map[string]uint8{},
-		SrcNames: tagNameMapping{
-			FieldNameToTag: map[string]string{},
-			TagToFieldName: map[string]string{},
-		},
-		DestNames: tagNameMapping{
-			FieldNameToTag: map[string]string{},
-			TagToFieldName: map[string]string{},
-		},
+	if dest.IsValid() && src.IsValid() {
+		key := flagsCacheKey{toType: toType, fromType: fromType, must: opt.Must, noPanic: opt.NoPanic}
+
+		flagsCacheLock.RLock()
+		cached, ok := flagsCacheMap[key]
+		flagsCacheLock.RUnlock()
+		if ok {
+			return cloneFlags(cached), nil
+		}
+
+		parsed, err := parseFlags(dest, src, toType, fromType, opt)
+		if err != nil {
+			return flags{}, err
+		}
+
+		flagsCacheLock.Lock()
+		flagsCacheMap[key] = parsed
+		flagsCacheLock.Unlock()
+		return cloneFlags(parsed), nil
 	}
+
+	return parseFlags(dest, src, toType, fromType, opt)
+}
+
+// cloneFlags returns a copy of flgs whose mutable bit flags map is not
+// shared with the cache.
+func cloneFlags(flgs flags) flags {
+	if flgs.BitFlags != nil {
+		bitFlags := make(map[string]uint8, len(flgs.BitFlags))
+		for name, bits := range flgs.BitFlags {
+			bitFlags[name] = bits
+		}
+		flgs.BitFlags = bitFlags
+	}
+	return flgs
+}
+
+// parseFlags Parses struct tags for bit flags, field name.
+func parseFlags(dest, src reflect.Value, toType, fromType reflect.Type, opt Option) (flags, error) {
+	flgs := flags{}
 
 	mustOpt := opt.Must
 	noPanicOpt := opt.NoPanic
+	if mustOpt || noPanicOpt {
+		flgs.BitFlags = map[string]uint8{}
+	}
 
 	var toTypeFields, fromTypeFields []reflect.StructField
 	if dest.IsValid() {
@@ -767,9 +1227,19 @@ func getFlags(dest, src reflect.Value, toType, fromType reflect.Type, opt Option
 		if tags != "" {
 			var name string
 			var err error
-			if flgs.BitFlags[field.Name], name, err = parseTags(tags); err != nil {
+			var bits uint8
+			if bits, name, err = parseTags(tags); err != nil {
 				return flags{}, err
-			} else if name != "" {
+			}
+			if flgs.BitFlags == nil {
+				flgs.BitFlags = map[string]uint8{}
+			}
+			flgs.BitFlags[field.Name] = bits
+			if name != "" {
+				if flgs.DestNames.FieldNameToTag == nil {
+					flgs.DestNames.FieldNameToTag = map[string]string{}
+					flgs.DestNames.TagToFieldName = map[string]string{}
+				}
 				flgs.DestNames.FieldNameToTag[field.Name] = name
 				flgs.DestNames.TagToFieldName[name] = field.Name
 			}
@@ -794,6 +1264,10 @@ func getFlags(dest, src reflect.Value, toType, fromType reflect.Type, opt Option
 			if _, name, err = parseTags(tags); err != nil {
 				return flags{}, err
 			} else if name != "" {
+				if flgs.SrcNames.FieldNameToTag == nil {
+					flgs.SrcNames.FieldNameToTag = map[string]string{}
+					flgs.SrcNames.TagToFieldName = map[string]string{}
+				}
 				flgs.SrcNames.FieldNameToTag[field.Name] = name
 				flgs.SrcNames.TagToFieldName[name] = field.Name
 			}
@@ -868,44 +1342,4 @@ func driverValuer(v reflect.Value) (i driver.Valuer, ok bool) {
 
 	i, ok = v.Addr().Interface().(driver.Valuer)
 	return
-}
-
-func fieldByName(v reflect.Value, name string, caseSensitive bool) reflect.Value {
-	if caseSensitive {
-		return v.FieldByName(name)
-	}
-
-	// For case-insensitive matching, prioritize exported fields
-	// First try exact match (might be the exported field)
-	if field := v.FieldByName(name); field.IsValid() {
-		return field
-	}
-
-	// If exact match fails, perform case-insensitive matching
-	// but prioritize exported fields while preserving promoted-field lookup.
-	var candidates []reflect.Value
-	var candidateFields []reflect.StructField
-
-	for _, fieldType := range reflect.VisibleFields(v.Type()) {
-		if strings.EqualFold(fieldType.Name, name) {
-			field := v.FieldByIndex(fieldType.Index)
-			candidates = append(candidates, field)
-			candidateFields = append(candidateFields, fieldType)
-		}
-	}
-
-	// If there are multiple candidate fields, prioritize exported ones
-	for i, candidate := range candidates {
-		if candidateFields[i].IsExported() {
-			return candidate
-		}
-	}
-
-	// If no exported field found, return the first match (preserve original behavior)
-	if len(candidates) > 0 {
-		return candidates[0]
-	}
-
-	// If no match found, return zero value
-	return reflect.Value{}
 }
